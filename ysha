@@ -1,25 +1,16 @@
--- SlovoHelper: подсказки слов для игры в слова на Roblox (PlaceId 71106427459865).
--- Скрипт сам определяет текущую первую букву и показывает в окне подходящие слова из словаря.
--- Он ничего не печатает и не отправляет за тебя: слово ты вводишь сам.
--- Нужен экзекутор с: getconnections, debug.getupvalue(s), debug.info (так скрипт читает состояние игры).
---
--- ГДЕ ВСТАВЛЯТЬ СЛОВАРЬ: найди строку «ВСТАВЬ СЛОВАРЬ СЮДА» (Ctrl+F) ниже и вставь весь текст словаря
--- между строками  local WORDS_TEXT = [==[  и  ]==]  (по одному слову на строку, UTF-8). Больше ничего не нужно.
-
+-- SlovoHelper: окно справа сверху показывает слова на текущую букву. Ничего не печатает за тебя.
+-- Словарь вставь между [==[ и ]==] в WORDS_TEXT (по слову на строку, UTF-8).
 local CONFIG = {
-    ShowCount = 8,            -- сколько слов показывать в окне
-    Rank = "short",           -- "short": короткие | "long": длинные | "alpha": по алфавиту
-                              -- "hard": слова, после которых у соперника меньше вариантов
-    AvoidEndings = "ьъы",     -- слова на эти буквы идут в конце списка (правило игры для них неизвестно)
+    ShowCount = 8,            -- сколько слов показывать
+    Rank = "short",           -- "short" | "long" | "alpha" | "hard" (после слова у соперника меньше вариантов)
+    AvoidEndings = "ьъы",     -- слова на эти буквы идут в конце списка
     Ending = "",              -- если задана буква, подбираются только слова на неё
+    WindowY = 50,             -- отступ окна от верха экрана (под верхней панелью Roblox)
     Keys = {Hide = "RightControl", Unload = "End"},
 }
 
 -- ==================== ВСТАВЬ СЛОВАРЬ СЮДА ====================
--- Вставь весь словарь между [==[ и ]==] (первая пустая строка после [==[ не считается).
 local WORDS_TEXT = [==[
-
-
 время
 человек
 день
@@ -39940,20 +39931,11 @@ local WORDS_TEXT = [==[
 воздухонепроницаемость
 естествоиспытательница
 общераспространённость
+
+
 ]==]
 -- =============================================================
 
---[[PURE_BEGIN]]
--- Чистая логика без обращений к Roblox: проверяется отдельно от игры.
--- Как это устроено (чтобы поиск был мгновенным, как Ctrl+F):
---   1. Словарь хранится как обычные строки, по слову на запись (без таблиц символов).
---   2. Индекс по первой букве строится ОДИН раз, порциями по кадрам (без фриза игры).
---   3. Порядок слов для каждой буквы сортируется ОДИН раз и запоминается.
---   4. Подсказки на ходу — это только быстрый просмотр готового списка с ранним выходом.
--- В базу попадают только слова из букв а-я (ё = е) длиной 2-30. Каждая такая буква занимает
--- ровно 2 байта UTF-8, поэтому длина слова = #слово / 2, а последняя буква = последние 2 байта.
-
--- Приводит текст к виду, в котором слова сравнивает игра: строчные буквы, ё = е.
 local function canonical(text)
     local out = {}
     for _, cp in utf8.codes(text or "") do
@@ -40109,8 +40091,6 @@ local function suggestions(db, letter, opts)
 end
 --[[PURE_END]]
 
--- ===== Дальше код, который работает только внутри Roblox =====
-
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -40119,74 +40099,78 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local env = getgenv()
 if env.SlovoHelper and env.SlovoHelper.Unload then pcall(env.SlovoHelper.Unload) end
 
+-- Если чего-то нет, окно всё равно появится: букву можно выбрать кнопками.
+local unsupported
 if type(getconnections) ~= "function" then
-    warn("[SlovoHelper] Экзекутор не поддерживает getconnections")
-    return
-end
-if type(debug) ~= "table" or type(debug.getupvalue) ~= "function" or type(debug.getupvalues) ~= "function"
+    unsupported = "нет getconnections"
+elseif type(debug) ~= "table" or type(debug.getupvalue) ~= "function" or type(debug.getupvalues) ~= "function"
     or type(debug.info) ~= "function" then
-    warn("[SlovoHelper] Экзекутор не поддерживает debug.getupvalue(s)/debug.info")
-    return
+    unsupported = "нет debug.getupvalue(s)/debug.info"
 end
 
-local app = {
-    alive = true, used = {}, list = {}, total = 0, dirty = true, status = "Запуск", connections = {},
-}
+local app = {alive = true, used = {}, list = {}, total = 0, dirty = true, status = "Запуск", connections = {}}
 
--- ---------- словарь (берётся из WORDS_TEXT выше, внешние файлы не нужны) ----------
+local function connect(signal, callback)
+    local connection = signal:Connect(callback)
+    app.connections[#app.connections + 1] = connection
+    return connection
+end
+
 local db = {byFirst = {}, startCount = {}, total = 0, cache = {}}
-local builder = nil -- пока не nil, индекс строится в фоне (см. Heartbeat)
+local builder = nil -- пока не nil, индекс строится в фоне
 if WORDS_TEXT:find("%S") then
     builder = newBuilder(WORDS_TEXT)
     app.status = "Словарь: загрузка…"
 else
     app.status = "Словарь пуст: вставь его в WORDS_TEXT"
-    warn("[SlovoHelper] " .. app.status)
 end
 
--- ---------- доступ к состоянию игры ----------
--- Игра хранит состояние в замыкании функции submitWord (обработчик TypingCapture.FocusLost):
--- upvalue 1 = поле ввода, 2 = таблица состояния, 3 = время блокировки, 4 = отправка в процессе.
--- Скрипт только читает эту таблицу и ничего в неё не пишет.
+-- ---------- чтение состояния игры (только чтение) ----------
 local binding, nextBind = nil, 0
 
+-- Возвращает {box, submit} или nil и причину, почему не нашлось.
 local function findBinding()
-    local player = Players.LocalPlayer
-    local gui = player and player:FindFirstChild("PlayerGui")
-    gui = gui and gui:FindFirstChild("WordGameUI")
-    local canvas = gui and gui:FindFirstChild("Canvas")
-    local match = canvas and canvas:FindFirstChild("Match")
-    local box = match and match:FindFirstChild("TypingCapture")
-    if not box or not box:IsA("TextBox") then return nil end
-    for _, connection in ipairs(getconnections(box.FocusLost)) do
-        local callback = connection.Function
-        if type(callback) == "function" then
+    local node = Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerGui")
+    for _, name in ipairs({"WordGameUI", "Canvas", "Match", "TypingCapture"}) do
+        node = node and node:FindFirstChild(name)
+        if not node then return nil, "в интерфейсе нет " .. name end
+    end
+    if not node:IsA("TextBox") then return nil, "TypingCapture не TextBox" end
+    local connections = getconnections(node.FocusLost)
+    if #connections == 0 then return nil, "у TypingCapture нет обработчиков FocusLost" end
+    local sawFunction = false
+    for _, connection in ipairs(connections) do
+        local okF, callback = pcall(function() return connection.Function end)
+        if okF and type(callback) == "function" then
+            sawFunction = true
             local ok, values = pcall(debug.getupvalues, callback)
             if ok and type(values) == "table" then
                 for _, value in pairs(values) do
                     if type(value) == "function" and debug.info(value, "n") == "submitWord"
-                        and debug.getupvalue(value, 1) == box
+                        and debug.getupvalue(value, 1) == node
                         and type(debug.getupvalue(value, 3)) == "number"
                         and type(debug.getupvalue(value, 4)) == "boolean" then
-                        return {box = box, submit = value}
+                        return {box = node, submit = value}
                     end
                 end
             end
         end
     end
-    return nil
+    return nil, sawFunction and "submitWord не найден (игра обновилась?)" or "getconnections не отдаёт Function"
 end
 
 local function readState()
+    if unsupported then return nil end
     if not binding or not binding.box.Parent then
         binding = nil
         if os.clock() < nextBind then return nil end
         nextBind = os.clock() + 0.5
-        binding = findBinding()
+        binding, app.bindReason = findBinding()
     end
     if not binding then return nil end
     local state = debug.getupvalue(binding.submit, 2)
-    if type(state) ~= "table" or state.tableId == nil then return nil end
+    if type(state) ~= "table" or state.tableId == nil then app.bindReason = "партия не началась"; return nil end
+    app.bindReason = nil
     local letterChars = splitChars(canonical(type(state.letter) == "string" and state.letter or ""))
     return {
         key = table.concat({tostring(game.JobId), tostring(state.tableId), tostring(state.generation or 0),
@@ -40196,6 +40180,26 @@ local function readState()
         you = state.you, chooser = state.chooser,
         letter = letterChars[1], history = state.history, lastWord = state.lastWord,
     }
+end
+
+-- Запасной способ: одна видимая буква-метка в интерфейсе игры (если их несколько разных, не гадаем).
+local lastScan, scanned = -1, nil
+local function uiLetter()
+    if os.clock() - lastScan < 0.5 then return scanned end
+    lastScan, scanned = os.clock(), nil
+    local pg = Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerGui")
+    local root = pg and pg:FindFirstChild("WordGameUI")
+    if not root then return nil end
+    for _, object in ipairs(root:GetDescendants()) do
+        if object:IsA("TextLabel") and object.Visible then
+            local ok, text = pcall(canonical, object.Text)
+            if ok and #text == 2 and isLowerCyrillic(text) then
+                if scanned and scanned ~= text then scanned = nil; return nil end
+                scanned = text
+            end
+        end
+    end
+    return scanned
 end
 
 -- ---------- список слов ----------
@@ -40217,7 +40221,6 @@ local function recompute(snapshot)
     })
 end
 
--- Слова, принятые сервером, больше не предлагаем.
 local function onServerEvent(event)
     if type(event) ~= "table" or not app.alive then return end
     if event.kind == "accepted" then markUsed(event.word or "") end
@@ -40225,9 +40228,25 @@ end
 
 local function tick()
     local s = readState()
+    local forced, note = app.manual, nil
+    if forced then
+        note = "Буква выбрана вручную (нажми её ещё раз для авто)"
+    elseif not s then
+        forced = uiLetter()
+        if forced then note = "Буква по тексту интерфейса (эвристика)" end
+    end
+    if forced then
+        local merged = {matchId = "manual", history = {}}
+        for k, v in pairs(s or {}) do merged[k] = v end
+        merged.letter, merged.key = forced, tostring(merged.key) .. "|" .. forced
+        s = merged
+    end
     app.snapshot = s
-    if not s then setStatus("Жду интерфейс игры"); return end
-
+    if not s then
+        setStatus(unsupported and ("Нет авто-определения (" .. unsupported .. "): выбери букву кнопками")
+            or ("Жду игру: " .. tostring(app.bindReason or "…")))
+        return
+    end
     if s.matchId ~= app.matchId then
         app.matchId, app.used = s.matchId, {}
         app.dirty = true
@@ -40244,12 +40263,11 @@ local function tick()
         recompute(s)
         app.dirty = true
     end
-
     if not builder and db.total == 0 then
         setStatus("Словарь пуст: вставь его в WORDS_TEXT")
-        return
-    end
-    if s.phase == "choosing" then
+    elseif note then
+        setStatus(note)
+    elseif s.phase == "choosing" then
         setStatus(s.chooser == s.you and "Ты выбираешь букву" or "Соперник выбирает букву")
     elseif s.own then
         setStatus("Твой ход")
@@ -40258,23 +40276,29 @@ local function tick()
     end
 end
 
--- ---------- окно со словами ----------
+-- ---------- окно (справа сверху) ----------
 local gui = Instance.new("ScreenGui")
 gui.Name = "SlovoHelperGui"
 gui.ResetOnSpawn = false
-gui.DisplayOrder = 50
-do
-    local ok = pcall(function()
-        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+for _, getParent in ipairs({
+    function() return type(gethui) == "function" and gethui() end,
+    function() return game:GetService("CoreGui") end,
+    function() return Players.LocalPlayer:WaitForChild("PlayerGui") end,
+}) do
+    pcall(function()
+        local parent = getParent()
+        if parent then gui.Parent = parent end
     end)
-    if not ok or not gui.Parent then
-        gui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
-    end
+    if gui.Parent then break end
 end
 
+local LISTY = 118 -- где начинается список слов
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(300, 34 + CONFIG.ShowCount * 28 + 30)
-frame.Position = UDim2.new(0, 12, 0.5, -frame.Size.Y.Offset / 2)
+frame.AnchorPoint = Vector2.new(1, 0)
+frame.Position = UDim2.new(1, -12, 0, CONFIG.WindowY)
+frame.Size = UDim2.fromOffset(300, LISTY + CONFIG.ShowCount * 28 + 30)
 frame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
 frame.BackgroundTransparency = 0.1
 frame.BorderSizePixel = 0
@@ -40297,19 +40321,84 @@ local function makeLabel(y, height)
     return label
 end
 
+local function makeButton(text, x, y, w, h, color)
+    local button = Instance.new("TextButton")
+    button.Position = UDim2.fromOffset(x, y)
+    button.Size = UDim2.fromOffset(w, h)
+    button.BackgroundColor3 = color
+    button.BorderSizePixel = 0
+    button.Font = Enum.Font.SourceSansSemibold
+    button.TextSize = 16
+    button.TextColor3 = Color3.fromRGB(235, 235, 240)
+    button.Text = text
+    button.Parent = frame
+    return button
+end
+
 local title = makeLabel(6, 24)
-local statusLabel = makeLabel(34 + CONFIG.ShowCount * 28 + 2, 24)
+title.Size = UDim2.new(1, -90, 0, 24)
+
+-- Кнопки букв: клик по букве сразу показывает слова на неё, повторный клик возвращает авто-режим.
+local IDLE, ON = Color3.fromRGB(40, 44, 54), Color3.fromRGB(35, 140, 75)
+local letterButtons = {}
+for index, letter in ipairs(splitChars("абвгдежзийклмнопрстуфхцчшщэюя")) do
+    local button = makeButton(letter, 10 + ((index - 1) % 10) * 28, 32 + math.floor((index - 1) / 10) * 27, 26, 24, IDLE)
+    connect(button.MouseButton1Click, function()
+        app.manual = app.manual ~= letter and letter or nil
+        for other, otherButton in pairs(letterButtons) do
+            otherButton.BackgroundColor3 = other == app.manual and ON or IDLE
+        end
+        app.dirty = true
+    end)
+    letterButtons[letter] = button
+end
+
+local statusLabel = makeLabel(LISTY + CONFIG.ShowCount * 28 + 2, 24)
 statusLabel.Font = Enum.Font.SourceSans
 statusLabel.TextSize = 16
 statusLabel.TextColor3 = Color3.fromRGB(170, 175, 190)
 
 local rows = {}
 for index = 1, CONFIG.ShowCount do
-    local row = makeLabel(32 + (index - 1) * 28, 25)
+    local row = makeLabel(LISTY + (index - 1) * 28, 25)
     row.Font = Enum.Font.SourceSans
     row.Visible = false
     rows[index] = row
 end
+
+-- Кнопка «Дамп»: копирует в буфер обмена (и в файл) структуру интерфейса игры и причину, почему буква не находится.
+local function dumpInterface()
+    local lines = {"unsupported=" .. tostring(unsupported), "binding=" .. tostring(binding ~= nil),
+        "reason=" .. tostring(app.bindReason), "letter=" .. tostring(app.snapshot and app.snapshot.letter)}
+    local pg = Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerGui")
+    local root = pg and pg:FindFirstChild("WordGameUI")
+    if not root then
+        lines[#lines + 1] = "PlayerGui.WordGameUI: НЕТ; дочерние элементы PlayerGui:"
+        for _, child in ipairs(pg and pg:GetChildren() or {}) do lines[#lines + 1] = "  " .. child.Name .. " [" .. child.ClassName .. "]" end
+    else
+        local rootName = root:GetFullName()
+        for _, object in ipairs(root:GetDescendants()) do
+            if #lines >= 400 then lines[#lines + 1] = "…обрезано"; break end
+            local text = ""
+            if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
+                text = " «" .. tostring(object.Text):sub(1, 40) .. "»"
+            end
+            local okV, visible = pcall(function() return object.Visible end)
+            lines[#lines + 1] = object:GetFullName():sub(#rootName + 2) .. " [" .. object.ClassName .. "]"
+                .. (okV and visible == false and " (скрыт)" or "") .. text
+        end
+    end
+    local dump = table.concat(lines, "\n")
+    local clip = setclipboard or toclipboard
+    local saved = false
+    if clip then saved = pcall(clip, dump) end
+    if type(writefile) == "function" then pcall(writefile, "SlovoHelper_dump.txt", dump) end
+    print(dump)
+    app.flash = saved and "Дамп скопирован в буфер обмена" or "Дамп выведен в консоль (F9)"
+    app.flashUntil = os.clock() + 6
+    app.dirty = true
+end
+connect(makeButton("Дамп", 300 - 70, 6, 60, 22, IDLE).MouseButton1Click, dumpInterface)
 
 local function render()
     local s = app.snapshot
@@ -40319,16 +40408,11 @@ local function render()
         row.Visible = entry ~= nil
         if entry then row.Text = string.format("%s   →  %s", entry.word, entry.last) end
     end
-    statusLabel.Text = string.format("%s   [слов в словаре: %s]", app.status, builder and "…" or tostring(db.total))
+    local status = (app.flashUntil and os.clock() < app.flashUntil) and app.flash or app.status
+    statusLabel.Text = string.format("%s   [слов: %s]", status, builder and "…" or tostring(db.total))
 end
 
 -- ---------- подключения ----------
-local function connect(signal, callback)
-    local connection = signal:Connect(callback)
-    app.connections[#app.connections + 1] = connection
-    return connection
-end
-
 local remote, remoteConnection
 local function connectRemote()
     local wordGame = ReplicatedStorage:FindFirstChild("WordGame")
@@ -40353,7 +40437,7 @@ connect(RunService.Heartbeat, function(dt)
     if not app.alive then return end
     local ok, failure = xpcall(function()
         if builder then
-            if not builder.step(0.005) then return end -- индекс строится порциями, не больше 5 мс на кадр
+            if not builder.step(0.005) then return end -- не больше 5 мс на кадр
             db, builder = builder.db, nil
             app.dirty = true
         end
